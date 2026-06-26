@@ -1032,8 +1032,10 @@ function lbKey(diff){return LB_KEY_BASE+diff;}
 function isLbDiff(diff){return LB_DIFFS.indexOf(diff)>=0;}
 const PASS=GAME_DATA.meta.passScorePerLevel;
 
-// 排行榜后端地址(部署后自动替换)
-const API_BASE="https://competitor-quickstart.onrender.com";
+// Turso 云端数据库(直接前端调用, 无需后端服务器)
+const TURSO_HOST="leons-share-folder-leonintown-droid.aws-ap-northeast-1.turso.io";
+const TURSO_TOKEN="eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3ODI0NjUxOTYsImlkIjoiMDE5ZjAzMzMtZjUwMS03NTYxLWIwOGUtYTA3YWVlZGMxYjU3IiwicmlkIjoiYzEwM2Q4YzItZmIxOC00OWQ5LTlmNWEtMDZkNTI3NmVlNDE5In0.nha2SgTXmuWeiSMJMcFWXaCnPIf0R3rt4Gs7vWkChcr1f0_nKe5id46sP6EnNYGbU6HNLjRxWTBv3GpiYUSqDA";
+var _tursoReady=false;
 
 const ctx={
   state:STATE.START,difficulty:"basic",
@@ -1067,74 +1069,102 @@ function loadProfile(){
 }
 function saveProfile(p){try{localStorage.setItem(PROFILE_KEY,JSON.stringify(p));}catch(e){}}
 
-/* ============ 排行榜存储(本地 localStorage / 远程 API 自动切换) ============ */
-function _apiPost(url,body){return fetch(API_BASE+url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json();});}
+/* ============ 排行榜存储: Turso 云端直连 ============ */
+function _tArgs(vals){
+  return vals.map(function(v){
+    if(v==null)return{type:"null",value:null};
+    if(typeof v==="number")return{type:"integer",value:String(v)};
+    return{type:"text",value:String(v)};
+  });
+}
+function _tCall(requests){
+  return fetch("https://"+TURSO_HOST+"/v2/pipeline",{
+    method:"POST",
+    headers:{"Authorization":"Bearer "+TURSO_TOKEN,"Content-Type":"application/json"},
+    body:JSON.stringify({requests:requests})
+  }).then(function(r){return r.json();});
+}
+function _tParse(raw){
+  var rows=[];
+  try{
+    if(raw&&raw.results){raw.results.forEach(function(r){
+      if(r.type==="ok"&&r.response&&r.response.result&&r.response.result.rows){
+        var cols=r.response.result.cols.map(function(c){return c.name;});
+        r.response.result.rows.forEach(function(rr){
+          var obj={};
+          rr.forEach(function(v,i){obj[cols[i]]=v&&v.value!=null?v.value:null;});
+          rows.push(obj);
+        });
+      }
+    });}
+  }catch(e){}
+  return rows;
+}
+function _buildLB(rows,userId,diff){
+  var dr=rows.filter(function(r){return r.user_id===userId&&r.difficulty===diff;});
+  var fs=new Array(GAME_DATA.levels.length).fill(null);
+  var lt=0;
+  dr.forEach(function(r){
+    if(r.level_index>=0&&r.level_index<GAME_DATA.levels.length)fs[r.level_index]=Number(r.score);
+    if(r.recorded_at>lt)lt=Number(r.recorded_at);
+  });
+  return{id:userId,firstScores:fs,score:fs.reduce(function(s,v){return s+(v||0);},0),allDone:fs.every(function(v){return v!=null;}),ts:lt||Math.floor(Date.now()/1000)};
+}
+
+function ensureTurso(){
+  if(_tursoReady)return Promise.resolve();
+  return _tCall([
+    {type:"execute",stmt:{sql:"CREATE TABLE IF NOT EXISTS scores(user_id TEXT NOT NULL, difficulty TEXT NOT NULL, level_index INTEGER NOT NULL, score INTEGER NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(user_id,difficulty,level_index))"}},
+    {type:"close"}
+  ]).then(function(){_tursoReady=true;});
+}
 
 async function loadBoard(diff){
-  if(!API_BASE){
-    try{const raw=localStorage.getItem(lbKey(diff));if(raw){const d=JSON.parse(raw);if(d&&Array.isArray(d.entries))return d.entries;}}catch(e){}
-    return [];
-  }
-  try{const j=await fetch(API_BASE+'/api/leaderboard/'+diff).then(r=>r.json());return j.entries||[];}
-  catch(e){console.warn('loadBoard API failed:',e);return[];}
+  await ensureTurso();
+  try{
+    var r=await _tCall([
+      {type:"execute",stmt:{sql:"SELECT user_id,difficulty,level_index,score,recorded_at FROM scores WHERE difficulty=? ORDER BY user_id",args:_tArgs([diff])}},
+      {type:"close"}
+    ]);
+    var allRows=_tParse(r);
+    var userIds=[];
+    allRows.forEach(function(rr){if(userIds.indexOf(rr.user_id)===-1)userIds.push(rr.user_id);});
+    return userIds.map(function(uid){return _buildLB(allRows,uid,diff);})
+      .filter(function(e){return e.firstScores.some(function(v){return v!=null;});})
+      .sort(function(a,b){return(b.score-a.score)||(a.ts-b.ts);});
+  }catch(e){console.warn("loadBoard failed:",e);return[];}
 }
-async function saveBoard(diff,entries){
-  if(!API_BASE){try{localStorage.setItem(lbKey(diff),JSON.stringify({entries:entries}));}catch(e){}return;}
-  // API 模式不需要 saveBoard(由 recordLeaderboard/reset 驱动)
-}
+function saveBoard(){} // no-op: Turso handles persistence
+
 async function getMyEntry(diff){
   if(!ctx.profile)return null;
-  if(!API_BASE){
-    const board=await loadBoard(diff);
-    let e=board.find(x=>x.id===ctx.profile.userId);
-    if(!e){
-      e={id:ctx.profile.userId, firstScores:GAME_DATA.levels.map(()=>null), score:0, allDone:false, ts:Date.now()};
-      board.push(e);saveBoard(diff,board);
-    }else if(!Array.isArray(e.firstScores)||e.firstScores.length!==GAME_DATA.levels.length){
-      e.firstScores=GAME_DATA.levels.map(()=>null);e.score=0;e.allDone=false;saveBoard(diff,board);
-    }
-    return e;
-  }
-  // API 模式:注册用户,服务器自动建记录
-  try{await _apiPost('/api/register',{userId:ctx.profile.userId});return {id:ctx.profile.userId,firstScores:GAME_DATA.levels.map(()=>null),score:0,allDone:false,ts:Date.now()};}
-  catch(e){console.warn('register failed:',e);return null;}
+  await ensureTurso();
+  return{id:ctx.profile.userId,firstScores:GAME_DATA.levels.map(function(){return null;}),score:0,allDone:false,ts:Math.floor(Date.now()/1000)};
 }
-/* 关卡完成时尝试记入排行榜(仅进阶版/大师版、已参榜):
-   - 每关只记「首次」得分;已记录过则不覆盖(重答不重置)
-   - 全部关卡记录后 allDone=true */
-async function recordLeaderboard(levelIndex, levelScore){
-  const diff=ctx.difficulty;
-  if(!isLbDiff(diff)) return;
-  if(!ctx.profile||!ctx.profile.joinLeaderboard) return;
-  if(!API_BASE){
-    const board=await loadBoard(diff);
-    let e=board.find(x=>x.id===ctx.profile.userId);
-    if(!e){e={id:ctx.profile.userId, firstScores:GAME_DATA.levels.map(()=>null), score:0, allDone:false, ts:Date.now()};board.push(e);}
-    if(e.firstScores[levelIndex]==null){
-      e.firstScores[levelIndex]=levelScore;
-      e.score=e.firstScores.reduce((s,v)=>s+(v||0),0);
-      e.ts=Date.now();
-    }
-    e.allDone=e.firstScores.every(v=>v!=null);
-    saveBoard(diff,board);
-    return;
-  }
-  // API 模式
-  try{await _apiPost('/api/score',{userId:ctx.profile.userId,difficulty:diff,levelIndex,levelScore});}
-  catch(e){console.warn('score API failed:',e);}
+async function recordLeaderboard(levelIndex,levelScore){
+  var diff=ctx.difficulty;
+  if(!isLbDiff(diff))return;
+  if(!ctx.profile||!ctx.profile.joinLeaderboard)return;
+  await ensureTurso();
+  var now=Math.floor(Date.now()/1000);
+  try{
+    await _tCall([
+      {type:"execute",stmt:{sql:"INSERT OR IGNORE INTO scores(user_id,difficulty,level_index,score,recorded_at) VALUES(?,?,?,?,?)",args:_tArgs([ctx.profile.userId,diff,levelIndex,levelScore,now])}},
+      {type:"close"}
+    ]);
+  }catch(e){console.warn("recordLeaderboard failed:",e);}
 }
 async function resetMyLeaderboard(diff){
   if(!ctx.profile)return;
-  if(!API_BASE){
-    const board=await loadBoard(diff);
-    const me=board.find(x=>x.id===ctx.profile.userId);
-    if(me){me.firstScores=GAME_DATA.levels.map(()=>null);me.score=0;me.allDone=false;me.ts=Date.now();saveBoard(diff,board);}
-    return;
-  }
-  try{await _apiPost('/api/reset',{userId:ctx.profile.userId,difficulty:diff});}
-  catch(e){console.warn('reset API failed:',e);}
+  await ensureTurso();
+  try{
+    await _tCall([
+      {type:"execute",stmt:{sql:"DELETE FROM scores WHERE user_id=? AND difficulty=?",args:_tArgs([ctx.profile.userId,diff])}},
+      {type:"close"}
+    ]);
+  }catch(e){console.warn("resetMyLeaderboard failed:",e);}
 }
-function lbProgressCount(e){return e?e.firstScores.filter(v=>v!=null).length:0;}
+function lbProgressCount(e){return e?e.firstScores.filter(function(v){return v!=null;}).length:0;}
 
 const $=id=>document.getElementById(id);
 const screens={};
