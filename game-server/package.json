@@ -1,0 +1,13 @@
+{
+  "name": "competitor-quickstart-server",
+  "version": "1.0.0",
+  "description": "竞品认知·快速上手 排行榜后端",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.0"
+  }
+}

@@ -1,0 +1,10 @@
+# 临时文件
+*.log
+node_modules/
+
+# 运行时生成的数据库文件
+leaderboard_data.json
+
+# .uploads 目录
+.uploads/
+.DS_Store
