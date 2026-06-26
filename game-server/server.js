@@ -1,8 +1,6 @@
 /* ============================================
-   竞品认知·快速上手 - 排行榜后端
-   零依赖, Turso HTTP API 直连, 数据永久保存
-
-   部署: node server.js (无需 npm install)
+   竞品认知·快速上手 - 排行榜后端 v4
+   零依赖, Turso HTTP API 直连 + 调试端点
    ============================================ */
 
 const http = require("http");
@@ -11,6 +9,7 @@ const https = require("https");
 const PORT = process.env.PORT || 3000;
 const LEVEL_COUNT = 6;
 const LB_DIFFS = ["advanced", "master"];
+const VERSION = "v4-debug";
 
 const TURSO_HOST = "leons-share-folder-leonintown-droid.aws-ap-northeast-1.turso.io";
 const TURSO_TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3ODI0NjUxOTYsImlkIjoiMDE5ZjAzMzMtZjUwMS03NTYxLWIwOGUtYTA3YWVlZGMxYjU3IiwicmlkIjoiYzEwM2Q4YzItZmIxOC00OWQ5LTlmNWEtMDZkNTI3NmVlNDE5In0.nha2SgTXmuWeiSMJMcFWXaCnPIf0R3rt4Gs7vWkChcr1f0_nKe5id46sP6EnNYGbU6HNLjRxWTBv3GpiYUSqDA";
@@ -18,22 +17,27 @@ const TURSO_TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOj
 // ---------- Turso HTTP API ----------
 function tursoQuery(sql, args) {
   return new Promise((resolve, reject) => {
-    var body = JSON.stringify(args
-      ? { statements: [ { sql: sql, args: args } ] }
-      : { statements: [ sql ] });
+    var body = args
+      ? JSON.stringify({ statements: [{ sql: sql, args: args }] })
+      : JSON.stringify({ statements: [sql] });
     var req = https.request({
       hostname: TURSO_HOST, port: 443, path: "/v2/pipeline",
       method: "POST",
-      headers: { "Authorization": "Bearer " + TURSO_TOKEN, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }
+      headers: {
+        "Authorization": "Bearer " + TURSO_TOKEN,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body)
+      }
     }, function(res) {
       var data = "";
       res.on("data", function(c) { data += c; });
       res.on("end", function() {
-        try { resolve(JSON.parse(data)); }
-        catch(e) { reject(e); }
+        try { var j = JSON.parse(data); resolve(j); }
+        catch(e) { reject(new Error("JSON parse fail: " + data.substring(0,200))); }
       });
     });
     req.on("error", reject);
+    req.setTimeout && req.setTimeout(15000, function() { req.destroy(); reject(new Error("Turso timeout")); });
     req.write(body);
     req.end();
   });
@@ -41,43 +45,54 @@ function tursoQuery(sql, args) {
 
 // ---------- entry 构造 ----------
 function buildEntry(rows, userId, diff) {
-  var diffRows = rows.filter(function(r) { return r.user_id === userId && r.difficulty === diff; });
+  var dr = rows.filter(function(r) { return r.user_id === userId && r.difficulty === diff; });
   var firstScores = new Array(LEVEL_COUNT).fill(null);
   var latestTs = 0;
-  diffRows.forEach(function(r) {
+  dr.forEach(function(r) {
     if (r.level_index >= 0 && r.level_index < LEVEL_COUNT) firstScores[r.level_index] = r.score;
     if (r.recorded_at > latestTs) latestTs = r.recorded_at;
   });
   return {
-    id: userId,
-    firstScores: firstScores,
+    id: userId, firstScores: firstScores,
     score: firstScores.reduce(function(s, v) { return s + (v || 0); }, 0),
     allDone: firstScores.every(function(v) { return v != null; }),
     ts: latestTs || Math.floor(Date.now() / 1000)
   };
 }
 
-function parseTursoRows(result) {
+function parseRows(raw) {
   var rows = [];
-  if (result && result.results && result.results[0] && result.results[0].response && result.results[0].response.result && result.results[0].response.result.rows) {
-    // Turso pipeline response format v2
-    var cols = result.results[0].response.result.cols.map(function(c) { return c.name; });
-    result.results[0].response.result.rows.forEach(function(r) {
-      var obj = {};
-      r.forEach(function(v, i) { obj[cols[i]] = v.value != null ? v.value : null; });
-      rows.push(obj);
-    });
-  }
+  try {
+    if (raw && raw.results && raw.results[0]) {
+      var r = raw.results[0];
+      // Try v2 response format first
+      if (r.response && r.response.result && r.response.result.cols && r.response.result.rows) {
+        var cols = r.response.result.cols.map(function(c) { return c.name; });
+        r.response.result.rows.forEach(function(rr) {
+          var obj = {};
+          rr.forEach(function(v, i) { obj[cols[i]] = v && v.value != null ? v.value : (v != null ? v : null); });
+          rows.push(obj);
+        });
+      }
+      // Fallback: v1 format
+      else if (r.columns && r.rows) {
+        r.rows.forEach(function(rr) {
+          var obj = {};
+          r.columns.forEach(function(c, i) { obj[c] = rr[i]; });
+          rows.push(obj);
+        });
+      }
+    }
+  } catch(e) { console.error("parseRows error:", e); }
   return rows;
 }
 
 // ---------- 工具 ----------
 function readBody(req) {
-  return new Promise(function(resolve, reject) {
+  return new Promise(function(resolve) {
     var body = "";
-    req.on("data", function(c) { body += c; if (body.length > 1e5) reject("too large"); });
+    req.on("data", function(c) { body += c; });
     req.on("end", function() { try { resolve(JSON.parse(body || "{}")); } catch(e) { resolve({}); } });
-    req.on("error", reject);
   });
 }
 function json(res, data, status) {
@@ -102,17 +117,46 @@ var server = http.createServer(async function(req, res) {
   try {
     // --- 健康检查 ---
     if (p === "/api/health" && req.method === "GET") {
-      var r = await tursoQuery("SELECT COUNT(*) AS cnt FROM scores");
-      var rows = parseTursoRows(r);
-      var cnt = rows.length > 0 ? Number(rows[0].cnt || 0) : 0;
-      return json(res, { ok: true, scores: cnt, levelCount: LEVEL_COUNT, storage: "turso" });
+      return json(res, { ok: true, version: VERSION, levelCount: LEVEL_COUNT, storage: "turso" });
+    }
+
+    // --- 调试: 原始 Turso 操作 ---
+    if (p === "/api/debug" && req.method === "GET") {
+      // 先 TRUNCATE 清空旧数据(调试用, 你可以在 Render 日志看结果)
+      console.log("=== DEBUG: 清空旧数据 ===");
+      var del = await tursoQuery("DELETE FROM scores");
+      console.log("DELETE 响应:", JSON.stringify(del).substring(0, 300));
+
+      // 重新建表
+      console.log("=== DEBUG: 建表 ===");
+      var ct = await tursoQuery("CREATE TABLE IF NOT EXISTS scores(user_id TEXT NOT NULL, difficulty TEXT NOT NULL, level_index INTEGER NOT NULL, score INTEGER NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(user_id,difficulty,level_index))");
+      console.log("CREATE TABLE 响应:", JSON.stringify(ct).substring(0, 300));
+
+      // 插入数据
+      console.log("=== DEBUG: INSERT ===");
+      var ins = await tursoQuery(
+        "INSERT INTO scores(user_id,difficulty,level_index,score,recorded_at) VALUES(?,?,?,?,?)",
+        ["debug_user", "advanced", 0, 99, Math.floor(Date.now()/1000)]
+      );
+      console.log("INSERT 响应:", JSON.stringify(ins).substring(0, 500));
+
+      // 查询
+      console.log("=== DEBUG: SELECT ===");
+      var sel = await tursoQuery("SELECT * FROM scores");
+      console.log("SELECT 响应:", JSON.stringify(sel).substring(0, 500));
+
+      return json(res, {
+        version: VERSION,
+        create_table: JSON.stringify(ct).substring(0, 300),
+        insert: JSON.stringify(ins).substring(0, 300),
+        select: JSON.stringify(sel).substring(0, 500)
+      });
     }
 
     // --- 注册 ---
     if (p === "/api/register" && req.method === "POST") {
       var body = await readBody(req);
-      if (!body.userId) return json(res, { error: "需要 userId" }, 400);
-      return json(res, { ok: true, userId: body.userId.trim() });
+      return json(res, { ok: true, userId: (body.userId || "").trim() });
     }
 
     // --- 获取排行榜 ---
@@ -120,11 +164,10 @@ var server = http.createServer(async function(req, res) {
     if (lbMatch && req.method === "GET") {
       var diff = lbMatch[1];
       var r = await tursoQuery(
-        "SELECT user_id, difficulty, level_index, score, recorded_at FROM scores WHERE difficulty=? ORDER BY user_id, level_index",
+        "SELECT user_id, difficulty, level_index, score, recorded_at FROM scores WHERE difficulty=? ORDER BY user_id",
         [diff]
       );
-      var allRows = parseTursoRows(r);
-      console.log("排行榜查询 diff=" + diff + " rows=" + allRows.length);
+      var allRows = parseRows(r);
       var userIds = [];
       allRows.forEach(function(row) { if (userIds.indexOf(row.user_id) === -1) userIds.push(row.user_id); });
       var entries = userIds.map(function(uid) { return buildEntry(allRows, uid, diff); })
@@ -133,7 +176,7 @@ var server = http.createServer(async function(req, res) {
       return json(res, { entries: entries });
     }
 
-    // --- 记录得分(首次锁定) ---
+    // --- 记分 ---
     if (p === "/api/score" && req.method === "POST") {
       var body = await readBody(req);
       var userId = body.userId, difficulty = body.difficulty, levelIndex = body.levelIndex, levelScore = body.levelScore;
@@ -141,49 +184,47 @@ var server = http.createServer(async function(req, res) {
       if (LB_DIFFS.indexOf(difficulty) === -1) return json(res, { error: "无效 difficulty" }, 400);
       if (levelIndex < 0 || levelIndex >= LEVEL_COUNT) return json(res, { error: "levelIndex 超出范围" }, 400);
       var now = Math.floor(Date.now() / 1000);
-      console.log("记分: user=" + userId + " diff=" + difficulty + " level=" + levelIndex + " score=" + levelScore);
       var r = await tursoQuery(
         "INSERT OR IGNORE INTO scores(user_id,difficulty,level_index,score,recorded_at) VALUES(?,?,?,?,?)",
         [userId, difficulty, levelIndex, levelScore, now]
       );
-      // 检查 Turso 响应
-      var affected = 0;
-      if (r && r.results && r.results[0] && r.results[0].response && r.results[0].response.result) {
-        affected = r.results[0].response.result.rows_affected || r.results[0].response.result.row_count || 0;
-      }
-      console.log("记分结果: affected=" + affected);
-      return json(res, { ok: true, affected: affected });
+      // 立即验证
+      var sel = await tursoQuery("SELECT user_id, difficulty, level_index, score FROM scores WHERE user_id=? AND difficulty=?", [userId, difficulty]);
+      var verifyRows = parseRows(sel);
+      return json(res, {
+        ok: true,
+        version: VERSION,
+        raw_insert: JSON.stringify(r).substring(0, 200),
+        verify_count: verifyRows.length,
+        verify_rows: verifyRows.map(function(r) { return [r.user_id, r.level_index, r.score]; })
+      });
     }
 
     // --- 重置 ---
     if (p === "/api/reset" && req.method === "POST") {
       var body = await readBody(req);
-      var userId = body.userId, difficulty = body.difficulty;
-      if (!userId || !difficulty) return json(res, { error: "缺少字段" }, 400);
-      if (LB_DIFFS.indexOf(difficulty) === -1) return json(res, { error: "无效 difficulty" }, 400);
-      var r = await tursoQuery("DELETE FROM scores WHERE user_id=? AND difficulty=?", [userId, difficulty]);
+      if (!body.userId || !body.difficulty) return json(res, { error: "缺少字段" }, 400);
+      await tursoQuery("DELETE FROM scores WHERE user_id=? AND difficulty=?", [body.userId, body.difficulty]);
       return json(res, { ok: true });
     }
 
     json(res, { error: "not found" }, 404);
   } catch (e) {
     console.error("ERROR:", e.message || e);
-    json(res, { error: String(e.message || e) }, 500);
+    json(res, { error: String(e.message || e), version: VERSION }, 500);
   }
 });
 
 // ---------- 启动 ----------
 tursoQuery("CREATE TABLE IF NOT EXISTS scores(user_id TEXT NOT NULL, difficulty TEXT NOT NULL, level_index INTEGER NOT NULL, score INTEGER NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(user_id,difficulty,level_index))")
-  .then(function(initResult) {
-    console.log("Turso 建表响应: " + JSON.stringify(initResult).substring(0, 200));
+  .then(function() {
     server.listen(PORT, function() {
-      console.log("✅ 排行榜后端(v3)已启动: http://localhost:" + PORT);
-      console.log("   零依赖, 数据永久保存在 Turso 云端");
+      console.log("✅ 排行榜后端 " + VERSION + " 已启动: http://localhost:" + PORT);
     });
   })
   .catch(function(e) {
-    console.error("Turso 建表失败:", e);
+    console.error("启动失败:", e);
     server.listen(PORT, function() {
-      console.log("⚠️  排行榜后端已启动(建表失败): http://localhost:" + PORT);
+      console.log("⚠️  启动(fallback) " + VERSION + ": " + PORT);
     });
   });
