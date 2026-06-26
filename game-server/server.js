@@ -1,35 +1,42 @@
 /* ============================================
    竞品认知·快速上手 - 排行榜后端
-   Turso 云端 SQLite, 数据永久保存不丢失
+   零依赖, Turso HTTP API 直连, 数据永久保存
 
-   部署: node server.js
+   部署: node server.js (无需 npm install)
    ============================================ */
 
 const http = require("http");
+const https = require("https");
 
 const PORT = process.env.PORT || 3000;
 const LEVEL_COUNT = 6;
 const LB_DIFFS = ["advanced", "master"];
 
-// ---- 懒加载 Turso, 用 connection string 重试确保建表 ----
-const TURSO_URL = process.env.TURSO_URL || "libsql://leons-share-folder-leonintown-droid.aws-ap-northeast-1.turso.io";
-const TURSO_TOKEN = process.env.TURSO_TOKEN || "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3ODI0NjUxOTYsImlkIjoiMDE5ZjAzMzMtZjUwMS03NTYxLWIwOGUtYTA3YWVlZGMxYjU3IiwicmlkIjoiYzEwM2Q4YzItZmIxOC00OWQ5LTlmNWEtMDZkNTI3NmVlNDE5In0.nha2SgTXmuWeiSMJMcFWXaCnPIf0R3rt4Gs7vWkChcr1f0_nKe5id46sP6EnNYGbU6HNLjRxWTBv3GpiYUSqDA";
-let _db = null;
-async function getDb() {
-  if (_db) return _db;
-  const { createClient } = require("@libsql/client");
-  _db = createClient({ url: TURSO_URL, authToken: TURSO_TOKEN });
-  await _db.execute(`
-    CREATE TABLE IF NOT EXISTS scores (
-      user_id     TEXT NOT NULL,
-      difficulty  TEXT NOT NULL,
-      level_index INTEGER NOT NULL,
-      score       INTEGER NOT NULL,
-      recorded_at INTEGER NOT NULL,
-      PRIMARY KEY (user_id, difficulty, level_index)
-    )
-  `);
-  return _db;
+const TURSO_HOST = "leons-share-folder-leonintown-droid.aws-ap-northeast-1.turso.io";
+const TURSO_TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3ODI0NjUxOTYsImlkIjoiMDE5ZjAzMzMtZjUwMS03NTYxLWIwOGUtYTA3YWVlZGMxYjU3IiwicmlkIjoiYzEwM2Q4YzItZmIxOC00OWQ5LTlmNWEtMDZkNTI3NmVlNDE5In0.nha2SgTXmuWeiSMJMcFWXaCnPIf0R3rt4Gs7vWkChcr1f0_nKe5id46sP6EnNYGbU6HNLjRxWTBv3GpiYUSqDA";
+
+// ---------- 建表(启动时执行一次) ----------
+function tursoQuery(sql, args) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(args
+      ? { statements: [{ sql, args }] }
+      : { statements: [sql] });
+    const req = https.request({
+      hostname: TURSO_HOST, port: 443, path: "/v2/pipeline",
+      method: "POST",
+      headers: { "Authorization": "Bearer " + TURSO_TOKEN, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }
+    }, res => {
+      let data = "";
+      res.on("data", c => data += c);
+      res.on("end", () => {
+        try { resolve(JSON.parse(data)); }
+        catch(e) { reject(e); }
+      });
+    });
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
 }
 
 // ---------- entry 构造 ----------
@@ -59,8 +66,8 @@ function readBody(req) {
     req.on("error", reject);
   });
 }
-function json(res, data, status = 200) {
-  res.writeHead(status, {
+function json(res, data, status) {
+  res.writeHead(status || 200, {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -75,48 +82,56 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" });
     return res.end();
   }
-  const url = new URL(req.url, "http://localhost");
-  const p = url.pathname;
+  var url = new URL(req.url, "http://localhost");
+  var p = url.pathname;
 
   try {
     // --- 健康检查 ---
     if (p === "/api/health" && req.method === "GET") {
-      const db = await getDb();
-      const r = await db.execute("SELECT COUNT(*) AS c FROM scores");
-      const cnt = r.rows[0] ? Number(r.rows[0].c) : 0;
+      var r = await tursoQuery("SELECT COUNT(*) AS c FROM scores");
+      var cnt = 0;
+      if (r.results && r.results[0] && r.results[0].rows) cnt = Number(r.results[0].rows[0][0].value || 0);
       return json(res, { ok: true, scores: cnt, levelCount: LEVEL_COUNT, storage: "turso" });
     }
 
-    // --- 注册(兼容前端调用, 不需新建任何记录) ---
+    // --- 注册 ---
     if (p === "/api/register" && req.method === "POST") {
-      const { userId } = await readBody(req);
-      if (!userId) return json(res, { error: "需要 userId" }, 400);
-      return json(res, { ok: true, userId: userId.trim() });
+      var body = await readBody(req);
+      if (!body.userId) return json(res, { error: "需要 userId" }, 400);
+      return json(res, { ok: true, userId: body.userId.trim() });
     }
 
     // --- 获取排行榜 ---
-    const lbMatch = p.match(/^\/api\/leaderboard\/(advanced|master)$/);
+    var lbMatch = p.match(/^\/api\/leaderboard\/(advanced|master)$/);
     if (lbMatch && req.method === "GET") {
-      const diff = lbMatch[1];
-      const db = await getDb();
-      const r = await db.execute("SELECT user_id, difficulty, level_index, score, recorded_at FROM scores WHERE difficulty=? ORDER BY user_id, level_index", [diff]);
-      const allRows = r.rows.map(r => ({ user_id: r[0], difficulty: r[1], level_index: r[2], score: r[3], recorded_at: r[4] }));
-      const userIds = [...new Set(allRows.map(r => r.user_id))];
-      const entries = userIds.map(uid => buildEntry(allRows, uid, diff))
-        .filter(e => e.firstScores.some(v => v != null))
-        .sort((a, b) => (b.score - a.score) || (a.ts - b.ts));
-      return json(res, { entries });
+      var diff = lbMatch[1];
+      var r = await tursoQuery(
+        "SELECT user_id, difficulty, level_index, score, recorded_at FROM scores WHERE difficulty=? ORDER BY user_id, level_index",
+        [diff]
+      );
+      var allRows = [];
+      if (r.results && r.results[0] && r.results[0].rows) {
+        allRows = r.results[0].rows.map(function(row) {
+          return { user_id: row[0].value, difficulty: row[1].value, level_index: row[2].value, score: row[3].value, recorded_at: row[4].value };
+        });
+      }
+      var userIds = [];
+      allRows.forEach(function(row) { if (userIds.indexOf(row.user_id) === -1) userIds.push(row.user_id); });
+      var entries = userIds.map(function(uid) { return buildEntry(allRows, uid, diff); })
+        .filter(function(e) { return e.firstScores.some(function(v) { return v != null; }); })
+        .sort(function(a, b) { return (b.score - a.score) || (a.ts - b.ts); });
+      return json(res, { entries: entries });
     }
 
     // --- 记录得分(首次锁定) ---
     if (p === "/api/score" && req.method === "POST") {
-      const { userId, difficulty, levelIndex, levelScore } = await readBody(req);
+      var body = await readBody(req);
+      var userId = body.userId, difficulty = body.difficulty, levelIndex = body.levelIndex, levelScore = body.levelScore;
       if (!userId || !difficulty || levelIndex == null || levelScore == null) return json(res, { error: "缺少字段" }, 400);
-      if (!LB_DIFFS.includes(difficulty)) return json(res, { error: "无效 difficulty" }, 400);
+      if (LB_DIFFS.indexOf(difficulty) === -1) return json(res, { error: "无效 difficulty" }, 400);
       if (levelIndex < 0 || levelIndex >= LEVEL_COUNT) return json(res, { error: "levelIndex 超出范围" }, 400);
-      const db = await getDb();
-      const now = Math.floor(Date.now() / 1000);
-      await db.execute(
+      var now = Math.floor(Date.now() / 1000);
+      await tursoQuery(
         "INSERT OR IGNORE INTO scores(user_id,difficulty,level_index,score,recorded_at) VALUES(?,?,?,?,?)",
         [userId, difficulty, levelIndex, levelScore, now]
       );
@@ -125,11 +140,11 @@ const server = http.createServer(async (req, res) => {
 
     // --- 重置 ---
     if (p === "/api/reset" && req.method === "POST") {
-      const { userId, difficulty } = await readBody(req);
+      var body = await readBody(req);
+      var userId = body.userId, difficulty = body.difficulty;
       if (!userId || !difficulty) return json(res, { error: "缺少字段" }, 400);
-      if (!LB_DIFFS.includes(difficulty)) return json(res, { error: "无效 difficulty" }, 400);
-      const db = await getDb();
-      await db.execute("DELETE FROM scores WHERE user_id=? AND difficulty=?", [userId, difficulty]);
+      if (LB_DIFFS.indexOf(difficulty) === -1) return json(res, { error: "无效 difficulty" }, 400);
+      await tursoQuery("DELETE FROM scores WHERE user_id=? AND difficulty=?", [userId, difficulty]);
       return json(res, { ok: true });
     }
 
@@ -140,9 +155,18 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-getDb().then(() => {
-  server.listen(PORT, () => {
-    console.log("✅ 排行榜后端(Turso版)已启动: http://localhost:" + PORT);
-    console.log("   数据永久保存在 Turso 云端, 不丢失!");
+// ---------- 启动 ----------
+tursoQuery("CREATE TABLE IF NOT EXISTS scores(user_id TEXT NOT NULL, difficulty TEXT NOT NULL, level_index INTEGER NOT NULL, score INTEGER NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(user_id,difficulty,level_index))")
+  .then(function(initResult) {
+    console.log("Turso 建表完成, 启动服务...");
+    server.listen(PORT, function() {
+      console.log("✅ 排行榜后端(Turso直连版)已启动: http://localhost:" + PORT);
+      console.log("   零依赖, 数据永久保存在 Turso 云端");
+    });
+  })
+  .catch(function(e) {
+    console.error("Turso 建表失败:", e);
+    server.listen(PORT, function() {
+      console.log("⚠️  排行榜后端已启动(建表失败): http://localhost:" + PORT);
+    });
   });
-});
