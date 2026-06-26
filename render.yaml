@@ -1,0 +1,12 @@
+# Render Blueprint — 自动部署配置
+# 在 Render.com 连接此仓库后自动识别
+
+services:
+  - type: web
+    name: competitor-quickstart
+    env: node
+    rootDir: game-server
+    buildCommand: echo "zero deps, skip"
+    startCommand: node server.js
+    plan: free
+    healthCheckPath: /api/health

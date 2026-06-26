@@ -1032,8 +1032,8 @@ function lbKey(diff){return LB_KEY_BASE+diff;}
 function isLbDiff(diff){return LB_DIFFS.indexOf(diff)>=0;}
 const PASS=GAME_DATA.meta.passScorePerLevel;
 
-// 排行榜后端地址。留空 = 纯本地 localStorage 模式；填 URL = 远程 API 模式
-const API_BASE="http://localhost:3000";
+// 排行榜后端地址(部署后自动替换)
+const API_BASE="https://competitor-quickstart.onrender.com";
 
 const ctx={
   state:STATE.START,difficulty:"basic",
