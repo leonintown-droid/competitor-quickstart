@@ -6,7 +6,7 @@ services:
     name: competitor-quickstart
     env: node
     rootDir: game-server
-    buildCommand: echo "zero deps, skip"
+    buildCommand: npm install
     startCommand: node server.js
     plan: free
     healthCheckPath: /api/health
